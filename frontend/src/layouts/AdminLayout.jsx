@@ -42,6 +42,8 @@ export default function AdminLayout() {
   const { data: buildingsRes } = useQuery({
     queryKey: ['landlord-buildings'],
     queryFn: () => axiosClient.get('/landlord/buildings'),
+    initialData: user?.buildings ? { data: user.buildings } : undefined,
+    staleTime: 5 * 60 * 1000,
   });
 
   const buildings = buildingsRes?.data || user?.buildings || [];

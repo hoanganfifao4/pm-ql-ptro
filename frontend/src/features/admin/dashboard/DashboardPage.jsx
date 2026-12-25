@@ -17,8 +17,8 @@ export default function DashboardPage() {
   });
 
   const { data: roomsRes } = useQuery({
-    queryKey: ['rooms', buildingId],
-    queryFn: () => axiosClient.get(`/landlord/buildings/${buildingId}/rooms`),
+    queryKey: ['rooms-lite', buildingId],
+    queryFn: () => axiosClient.get(`/landlord/buildings/${buildingId}/rooms`, { params: { lite: 1 } }),
     enabled: !!buildingId,
   });
 

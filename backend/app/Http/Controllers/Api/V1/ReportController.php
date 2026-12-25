@@ -16,6 +16,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -29,58 +30,95 @@ class ReportController extends Controller
         $month = (int) $request->input('month', now()->month);
         $year = (int) $request->input('year', now()->year);
 
-        $roomQuery = Room::with('roomType')->whereHas('building', fn ($q) => $q->where('landlord_id', $landlordId));
-        if ($buildingId) {
-            $roomQuery->where('building_id', $buildingId);
-        }
-        $rooms = $roomQuery->get();
+        // 1. Single aggregate query for room counts (replaces loading all rooms + roomType)
+        $roomStats = DB::table('rooms')
+            ->join('buildings', 'rooms.building_id', '=', 'buildings.id')
+            ->where('buildings.landlord_id', $landlordId)
+            ->whereNull('buildings.deleted_at')
+            ->whereNull('rooms.deleted_at')
+            ->when($buildingId, fn ($q) => $q->where('rooms.building_id', $buildingId))
+            ->selectRaw("
+                COUNT(*)::int AS total_rooms,
+                COUNT(*) FILTER (WHERE rooms.status = 'occupied')::int AS occupied_rooms,
+                COUNT(*) FILTER (WHERE rooms.status = 'reserved')::int AS reserved_rooms,
+                COUNT(*) FILTER (WHERE rooms.status = 'available')::int AS available_rooms,
+                COUNT(*) FILTER (WHERE rooms.status = 'maintenance')::int AS maintenance_rooms
+            ")
+            ->first();
 
-        $totalRooms = $rooms->count();
-        $occupiedCount = $rooms->where('status', 'occupied')->count();
-        $reservedCount = $rooms->where('status', 'reserved')->count();
-        $availableCount = $rooms->where('status', 'available')->count();
-        $maintenanceCount = $rooms->where('status', 'maintenance')->count();
+        $totalRooms = (int) ($roomStats->total_rooms ?? 0);
+        $occupiedCount = (int) ($roomStats->occupied_rooms ?? 0);
 
-        $invoiceQuery = Invoice::with('contract.room.roomType')
-            ->where('status', '!=', 'cancelled')
-            ->whereHas('contract.room.building', fn ($q) => $q->where('landlord_id', $landlordId));
-        if ($buildingId) {
-            $invoiceQuery->whereHas('contract.room', fn ($q) => $q->where('building_id', $buildingId));
-        }
+        // 2. Single aggregate query for monthly invoice status & unpaid total
+        $invoiceStats = DB::table('invoices')
+            ->join('contracts', 'invoices.contract_id', '=', 'contracts.id')
+            ->join('rooms', 'contracts.room_id', '=', 'rooms.id')
+            ->join('buildings', 'rooms.building_id', '=', 'buildings.id')
+            ->where('buildings.landlord_id', $landlordId)
+            ->whereNull('buildings.deleted_at')
+            ->where('invoices.billing_month', $month)
+            ->where('invoices.billing_year', $year)
+            ->where('invoices.status', '!=', 'cancelled')
+            ->when($buildingId, fn ($q) => $q->where('rooms.building_id', $buildingId))
+            ->selectRaw("
+                COALESCE(SUM(CASE WHEN invoices.status IN ('unpaid', 'overdue') AND invoices.final_amount > 0 THEN invoices.final_amount ELSE 0 END), 0) AS unpaid_amount,
+                COUNT(*) FILTER (WHERE invoices.status IN ('unpaid', 'overdue'))::int AS unpaid_count,
+                COUNT(*) FILTER (WHERE invoices.status = 'paid')::int AS paid_count,
+                COUNT(*) FILTER (WHERE invoices.status = 'unpaid')::int AS only_unpaid_count,
+                COUNT(*) FILTER (WHERE invoices.status = 'overdue')::int AS overdue_count,
+                COUNT(*) FILTER (WHERE invoices.status = 'refunded')::int AS refunded_count
+            ")
+            ->first();
 
-        $monthInvoices = (clone $invoiceQuery)
-            ->where('billing_month', $month)
-            ->where('billing_year', $year)
-            ->get();
+        // 3. Single grouped query for 6-month revenue chart (replaces 7 sequential SUM queries)
+        $startSixMonths = Carbon::create($year, $month, 1)->subMonths(5)->startOfMonth();
+        $endSixMonths = Carbon::create($year, $month, 1)->endOfMonth();
 
-        $txQuery = PaymentTransaction::whereHas('invoice.contract.room.building', fn ($q) => $q->where('landlord_id', $landlordId));
-        if ($buildingId) {
-            $txQuery->whereHas('invoice.contract.room', fn ($q) => $q->where('building_id', $buildingId));
-        }
+        $monthlyTx = DB::table('payment_transactions')
+            ->join('invoices', 'payment_transactions.invoice_id', '=', 'invoices.id')
+            ->join('contracts', 'invoices.contract_id', '=', 'contracts.id')
+            ->join('rooms', 'contracts.room_id', '=', 'rooms.id')
+            ->join('buildings', 'rooms.building_id', '=', 'buildings.id')
+            ->where('buildings.landlord_id', $landlordId)
+            ->whereNull('buildings.deleted_at')
+            ->whereBetween('payment_transactions.paid_at', [$startSixMonths, $endSixMonths])
+            ->when($buildingId, fn ($q) => $q->where('rooms.building_id', $buildingId))
+            ->selectRaw("
+                EXTRACT(YEAR FROM payment_transactions.paid_at)::int AS yr,
+                EXTRACT(MONTH FROM payment_transactions.paid_at)::int AS mo,
+                COALESCE(SUM(payment_transactions.amount), 0) AS total
+            ")
+            ->groupByRaw('EXTRACT(YEAR FROM payment_transactions.paid_at), EXTRACT(MONTH FROM payment_transactions.paid_at)')
+            ->get()
+            ->keyBy(fn ($r) => $r->yr.'-'.$r->mo);
 
-        $monthNetRevenue = (clone $txQuery)
-            ->whereMonth('paid_at', $month)
-            ->whereYear('paid_at', $year)
-            ->sum('amount');
-
-        $unpaidAmount = $monthInvoices->whereIn('status', ['unpaid', 'overdue'])->where('final_amount', '>', 0)->sum('final_amount');
-        $unpaidCount = $monthInvoices->whereIn('status', ['unpaid', 'overdue'])->count();
-
-        // 6-month revenue chart
         $sixMonths = [];
         for ($i = 5; $i >= 0; $i--) {
             $dt = Carbon::create($year, $month, 1)->subMonths($i);
-            $rev = (clone $txQuery)
-                ->whereMonth('paid_at', $dt->month)
-                ->whereYear('paid_at', $dt->year)
-                ->sum('amount');
+            $key = $dt->year.'-'.$dt->month;
             $sixMonths[] = [
                 'label' => 'T'.$dt->month.'/'.$dt->year,
-                'revenue' => (float) $rev,
+                'revenue' => (float) ($monthlyTx->get($key)->total ?? 0),
             ];
         }
+        $monthNetRevenue = (float) ($monthlyTx->get($year.'-'.$month)->total ?? 0);
 
-        $expiringContracts = Contract::with(['room', 'activeContractTenants.tenant'])
+        // 4. Single aggregate query for maintenance costs
+        $maintStats = DB::table('maintenance_requests')
+            ->join('rooms', 'maintenance_requests.room_id', '=', 'rooms.id')
+            ->join('buildings', 'rooms.building_id', '=', 'buildings.id')
+            ->where('buildings.landlord_id', $landlordId)
+            ->whereNull('buildings.deleted_at')
+            ->where('maintenance_requests.status', 'done')
+            ->when($buildingId, fn ($q) => $q->where('rooms.building_id', $buildingId))
+            ->selectRaw("
+                COALESCE(SUM(CASE WHEN maintenance_requests.payer = 'landlord' THEN maintenance_requests.actual_cost ELSE 0 END), 0) AS landlord_cost,
+                COALESCE(SUM(CASE WHEN maintenance_requests.payer = 'tenant' THEN maintenance_requests.actual_cost ELSE 0 END), 0) AS tenant_cost
+            ")
+            ->first();
+
+        // 5. Expiring contracts in 30 days
+        $expiringContracts = Contract::with(['room:id,building_id,room_code', 'activeContractTenants.tenant:id,full_name,phone'])
             ->where('status', 'active')
             ->whereBetween('end_date', [now()->toDateString(), now()->addDays(30)->toDateString()])
             ->whereHas('room.building', function ($q) use ($landlordId, $buildingId) {
@@ -92,37 +130,29 @@ class ReportController extends Controller
             ->orderBy('end_date')
             ->get();
 
-        $maintQuery = MaintenanceRequest::where('status', 'done')
-            ->whereHas('room.building', fn ($q) => $q->where('landlord_id', $landlordId));
-        if ($buildingId) {
-            $maintQuery->whereHas('room', fn ($q) => $q->where('building_id', $buildingId));
-        }
-        $maintLandlordCost = (clone $maintQuery)->where('payer', 'landlord')->sum('actual_cost');
-        $maintTenantCost = (clone $maintQuery)->where('payer', 'tenant')->sum('actual_cost');
-
         return response()->json([
             'success' => true,
             'data' => [
                 'kpis' => [
-                    'month_revenue' => (float) $monthNetRevenue,
-                    'unpaid_amount' => (float) $unpaidAmount,
-                    'unpaid_count' => $unpaidCount,
+                    'month_revenue' => $monthNetRevenue,
+                    'unpaid_amount' => (float) ($invoiceStats->unpaid_amount ?? 0),
+                    'unpaid_count' => (int) ($invoiceStats->unpaid_count ?? 0),
                     'total_rooms' => $totalRooms,
                     'occupied_rooms' => $occupiedCount,
-                    'reserved_rooms' => $reservedCount,
-                    'available_rooms' => $availableCount,
-                    'maintenance_rooms' => $maintenanceCount,
+                    'reserved_rooms' => (int) ($roomStats->reserved_rooms ?? 0),
+                    'available_rooms' => (int) ($roomStats->available_rooms ?? 0),
+                    'maintenance_rooms' => (int) ($roomStats->maintenance_rooms ?? 0),
                     'occupancy_rate' => $totalRooms > 0 ? round(($occupiedCount / $totalRooms) * 100, 1) : 0,
                     'expiring_contracts_count' => $expiringContracts->count(),
-                    'maintenance_landlord_cost' => (float) $maintLandlordCost,
-                    'maintenance_tenant_cost' => (float) $maintTenantCost,
+                    'maintenance_landlord_cost' => (float) ($maintStats->landlord_cost ?? 0),
+                    'maintenance_tenant_cost' => (float) ($maintStats->tenant_cost ?? 0),
                 ],
                 'six_months_revenue' => $sixMonths,
                 'invoice_status_breakdown' => [
-                    'paid' => $monthInvoices->where('status', 'paid')->count(),
-                    'unpaid' => $monthInvoices->where('status', 'unpaid')->count(),
-                    'overdue' => $monthInvoices->where('status', 'overdue')->count(),
-                    'refunded' => $monthInvoices->where('status', 'refunded')->count(),
+                    'paid' => (int) ($invoiceStats->paid_count ?? 0),
+                    'unpaid' => (int) ($invoiceStats->only_unpaid_count ?? 0),
+                    'overdue' => (int) ($invoiceStats->overdue_count ?? 0),
+                    'refunded' => (int) ($invoiceStats->refunded_count ?? 0),
                 ],
                 'expiring_contracts' => $expiringContracts,
             ],

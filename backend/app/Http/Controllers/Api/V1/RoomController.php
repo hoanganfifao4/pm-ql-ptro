@@ -17,11 +17,11 @@ class RoomController extends Controller
     {
         abort_if((int) $building->landlord_id !== (int) $request->user()->id, 403);
 
-        $query = Room::with([
-            'roomType',
-            'assets',
-            'activeContract.activeContractTenants.tenant',
-        ])->where('building_id', $building->id);
+        $relations = $request->boolean('lite')
+            ? ['roomType:id,name,max_occupancy', 'activeContract:id,room_id,contract_code', 'activeContract.activeContractTenants.tenant:id,full_name']
+            : ['roomType', 'assets', 'activeContract.activeContractTenants.tenant'];
+
+        $query = Room::with($relations)->where('building_id', $building->id);
 
         if ($request->filled('status')) {
             $query->where('status', $request->string('status'));

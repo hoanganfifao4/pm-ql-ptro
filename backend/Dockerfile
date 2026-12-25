@@ -22,7 +22,9 @@ RUN apt-get update && apt-get install -y \
         bcmath \
         xml \
         opcache \
-    && a2enmod rewrite headers \
+    && a2enmod rewrite headers deflate \
+    && printf '<IfModule mod_deflate.c>\n  AddOutputFilterByType DEFLATE application/json text/html text/plain text/css application/javascript\n</IfModule>\n' > /etc/apache2/conf-available/gzip.conf \
+    && a2enconf gzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Composer
