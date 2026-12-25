@@ -1,8 +1,16 @@
 import axios from 'axios';
 import { useAuthStore } from '../stores/useAuthStore';
 
+function resolveApiBaseUrl() {
+  const raw = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return '/api/v1';
+  return raw.endsWith('/api/v1') ? raw : `${raw}/api/v1`;
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
+
 const axiosClient = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || '/api/v1',
+  baseURL: API_BASE_URL,
   headers: {
     Accept: 'application/json',
   },
@@ -35,8 +43,7 @@ axiosClient.interceptors.response.use(
 
 export async function downloadBlob(url, fallbackFilename) {
   const token = useAuthStore.getState().token;
-  const base = import.meta.env.VITE_API_URL || '/api/v1';
-  const res = await axios.get(`${base}${url}`, {
+  const res = await axios.get(`${API_BASE_URL}${url}`, {
     responseType: 'blob',
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
