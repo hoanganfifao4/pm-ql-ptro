@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect } from 'react';
+import { Suspense, lazy, useEffect, useRef } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import axiosClient from './api/axiosClient';
@@ -48,10 +48,18 @@ function PageLoader() {
 }
 
 function AuthHydrator({ children }) {
-  const { token, setUser, logout } = useAuthStore();
+  const { token, user, setUser, logout } = useAuthStore();
+  const hydratedRef = useRef(false);
 
   useEffect(() => {
-    if (!token) return;
+    if (!token) {
+      hydratedRef.current = false;
+      return;
+    }
+    if (hydratedRef.current) return;
+    hydratedRef.current = true;
+    // Skip redundant /auth/me right after login/register when user was already hydrated in memory
+    if (user && window.performance?.now() > 3000) return;
     axiosClient
       .get('/auth/me')
       .then((res) => setUser(res.data))

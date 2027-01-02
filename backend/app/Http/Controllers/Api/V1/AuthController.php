@@ -66,9 +66,10 @@ class AuthController extends Controller
             'password' => ['required', 'string'],
         ]);
 
-        $user = User::where('email', $data['login'])
-            ->orWhere('phone', $data['login'])
-            ->first();
+        $login = trim($data['login']);
+        $user = str_contains($login, '@')
+            ? User::where('email', $login)->first()
+            : User::where('phone', $login)->first();
 
         if (! $user || ! Hash::check($data['password'], $user->password)) {
             throw new BusinessException('Email/Số điện thoại hoặc mật khẩu không đúng.', 'INVALID_CREDENTIALS', 401);
@@ -131,9 +132,14 @@ class AuthController extends Controller
     private function loadProfile(User $user): User
     {
         if ($user->isLandlord()) {
-            return $user->load('buildings');
+            return $user->load('buildings:id,landlord_id,name,address,total_floors,billing_day,due_days,bank_code,bank_account_no,bank_account_name');
         }
 
-        return $user->load(['tenant.contractTenants' => fn ($q) => $q->where('status', 'active')->with('contract.room.building')]);
+        return $user->load([
+            'tenant:id,user_id,full_name,phone,identity_card,is_temp_registered',
+            'tenant.contractTenants' => fn ($q) => $q->where('status', 'active')
+                ->select('id', 'contract_id', 'tenant_id', 'is_representative', 'status')
+                ->with('contract:id,contract_code,room_id,status', 'contract.room:id,building_id,room_code', 'contract.room.building:id,name'),
+        ]);
     }
 }

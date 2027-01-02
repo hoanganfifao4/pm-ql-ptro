@@ -17,6 +17,10 @@ services:
         generateValue: true
       - key: APP_LOCALE
         value: vi
+      - key: BCRYPT_ROUNDS
+        value: "10"
+      - key: DB_PERSISTENT
+        value: "true"
       - key: LOG_CHANNEL
         value: stderr
       - key: SESSION_DRIVER

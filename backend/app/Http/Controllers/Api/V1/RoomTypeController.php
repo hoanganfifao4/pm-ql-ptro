@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1;
 
+use App\Exceptions\BusinessException;
 use App\Http\Controllers\Controller;
 use App\Models\Building;
 use App\Models\RoomType;
@@ -100,6 +101,11 @@ class RoomTypeController extends Controller
     public function destroy(Request $request, RoomType $roomType): JsonResponse
     {
         abort_if((int) $roomType->building?->landlord_id !== (int) $request->user()->id, 403);
+
+        if ($roomType->rooms()->exists()) {
+            throw new BusinessException('Không thể xóa loại phòng đang có phòng sử dụng.', 'ROOM_TYPE_IN_USE');
+        }
+
         $roomType->delete();
 
         return response()->json([

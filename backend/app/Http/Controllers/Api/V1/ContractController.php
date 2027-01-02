@@ -22,10 +22,11 @@ class ContractController extends Controller
         $landlordId = $request->user()->id;
 
         $query = Contract::with([
-            'room.building',
-            'room.roomType',
-            'contractTenants.tenant.user',
-            'contractServices.service',
+            'room:id,building_id,room_type_id,room_code,floor',
+            'room.building:id,landlord_id,name',
+            'room.roomType:id,name,max_occupancy',
+            'contractTenants.tenant.user:id,email,phone,is_active',
+            'contractServices.service:id,name,unit_label',
         ])->whereHas('room.building', fn ($q) => $q->where('landlord_id', $landlordId));
 
         if ($request->filled('building_id')) {

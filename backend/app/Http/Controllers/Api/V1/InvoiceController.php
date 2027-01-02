@@ -30,33 +30,86 @@ class InvoiceController extends Controller
     {
         $landlordId = $request->user()->id;
 
-        $query = Invoice::with([
-            'contract.room.building',
-            'contract.activeContractTenants.tenant',
-            'items',
-            'transactions',
-        ])->whereHas('contract.room.building', fn ($q) => $q->where('landlord_id', $landlordId));
+        $query = Invoice::query()
+            ->join('contracts', 'invoices.contract_id', '=', 'contracts.id')
+            ->join('rooms', 'contracts.room_id', '=', 'rooms.id')
+            ->join('buildings', 'rooms.building_id', '=', 'buildings.id')
+            ->leftJoin('contract_tenants as rep_ct', function ($join) {
+                $join->on('rep_ct.contract_id', '=', 'contracts.id')
+                    ->where('rep_ct.is_representative', true)
+                    ->where('rep_ct.status', 'active');
+            })
+            ->leftJoin('tenants as rep_t', 'rep_t.id', '=', 'rep_ct.tenant_id')
+            ->where('buildings.landlord_id', $landlordId)
+            ->whereNull('buildings.deleted_at')
+            ->whereNull('rooms.deleted_at')
+            ->whereNull('contracts.deleted_at')
+            ->select([
+                'invoices.*',
+                'contracts.contract_code as _contract_code',
+                'rooms.id as _room_id',
+                'rooms.room_code as _room_code',
+                'buildings.id as _building_id',
+                'buildings.name as _building_name',
+                'buildings.bank_code as _bank_code',
+                'buildings.bank_account_no as _bank_account_no',
+                'buildings.bank_account_name as _bank_account_name',
+                'rep_t.id as _rep_id',
+                'rep_t.full_name as _rep_name',
+                'rep_t.phone as _rep_phone',
+            ])
+            ->with(['items', 'transactions']);
 
         if ($request->filled('building_id')) {
-            $bId = (int) $request->input('building_id');
-            $query->whereHas('contract.room', fn ($q) => $q->where('building_id', $bId));
+            $query->where('rooms.building_id', (int) $request->input('building_id'));
         }
 
         if ($request->filled('month')) {
-            $query->where('billing_month', (int) $request->input('month'));
+            $query->where('invoices.billing_month', (int) $request->input('month'));
         }
         if ($request->filled('year')) {
-            $query->where('billing_year', (int) $request->input('year'));
+            $query->where('invoices.billing_year', (int) $request->input('year'));
         }
         if ($request->filled('status')) {
-            $query->where('status', $request->string('status'));
+            $query->where('invoices.status', $request->string('status'));
         }
         if ($request->boolean('has_proof')) {
-            $query->whereNotNull('payment_proof_url')->where('status', 'unpaid');
+            $query->whereNotNull('invoices.payment_proof_url')->where('invoices.status', 'unpaid');
         }
 
-        $invoices = $query->orderByDesc('id')->get()->map(function ($inv) {
-            $inv->setAttribute('vietqr_url', $this->vietQrService->buildQrUrl($inv));
+        $invoices = $query->orderByDesc('invoices.id')->get()->map(function (Invoice $inv) {
+            $building = new \App\Models\Building([
+                'name' => $inv->_building_name,
+                'bank_code' => $inv->_bank_code,
+                'bank_account_no' => $inv->_bank_account_no,
+                'bank_account_name' => $inv->_bank_account_name,
+            ]);
+            $building->id = $inv->_building_id;
+
+            $room = new \App\Models\Room(['room_code' => $inv->_room_code, 'building_id' => $inv->_building_id]);
+            $room->id = $inv->_room_id;
+            $room->setRelation('building', $building);
+
+            $contract = new \App\Models\Contract(['contract_code' => $inv->_contract_code, 'room_id' => $inv->_room_id]);
+            $contract->id = $inv->contract_id;
+            $contract->setRelation('room', $room);
+
+            if ($inv->_rep_id) {
+                $repTenant = new \App\Models\Tenant(['full_name' => $inv->_rep_name, 'phone' => $inv->_rep_phone]);
+                $repTenant->id = $inv->_rep_id;
+                $ct = new \App\Models\ContractTenant(['is_representative' => true, 'status' => 'active']);
+                $ct->setRelation('tenant', $repTenant);
+                $contract->setRelation('activeContractTenants', collect([$ct]));
+            } else {
+                $contract->setRelation('activeContractTenants', collect());
+            }
+
+            $inv->setRelation('contract', $contract);
+            $inv->setAttribute('vietqr_url', $this->vietQrService->buildQrUrl($inv, $building));
+
+            foreach (['_contract_code', '_room_id', '_room_code', '_building_id', '_building_name', '_bank_code', '_bank_account_no', '_bank_account_name', '_rep_id', '_rep_name', '_rep_phone'] as $tmp) {
+                unset($inv->{$tmp});
+            }
 
             return $inv;
         });

@@ -23,8 +23,12 @@ class MaintenanceRequestController extends Controller
     {
         $landlordId = $request->user()->id;
 
-        $query = MaintenanceRequest::with(['room.building', 'roomAsset', 'reporter'])
-            ->whereHas('room.building', fn ($q) => $q->where('landlord_id', $landlordId));
+        $query = MaintenanceRequest::with([
+            'room:id,building_id,room_code',
+            'room.building:id,landlord_id,name',
+            'roomAsset:id,name,serial_code,condition_status',
+            'reporter:id,full_name,phone',
+        ])->whereHas('room.building', fn ($q) => $q->where('landlord_id', $landlordId));
 
         if ($request->filled('building_id')) {
             $bId = (int) $request->input('building_id');
